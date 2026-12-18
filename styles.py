@@ -268,6 +268,10 @@ h1:not(.comic-title), h2, h3,
     background-color: var(--comic-yellow);
 }
 
+.comic-sticker--notfound {
+    background-color: #D8D4CC;
+}
+
 .comic-sticker--general {
     background-color: #E2D1F0;
 }
@@ -287,9 +291,10 @@ h1:not(.comic-title), h2, h3,
     color: var(--comic-ink);
 }
 
-/* 13. Inputs: chat input, selectbox, file uploader, radio, and slider */
+/* 13. Inputs: chat input, selectbox, multiselect, file uploader, radio, and slider */
 [data-testid="stChatInput"] > div,
 [data-testid="stSelectbox"] [data-baseweb="select"] > div,
+[data-testid="stMultiSelect"] [data-baseweb="select"] > div,
 [data-testid="stFileUploader"] section {
     background-color: var(--comic-paper-light) !important;
     border: 3px solid var(--comic-ink) !important;

@@ -31,6 +31,8 @@ from rag import (
     extract_pages,
     has_valid_api_key,
     is_error_message,
+    merge_glossaries,
+    retrieve,
 )
 
 RESULTS_COLUMNS = [
@@ -119,8 +121,13 @@ def score_answer(
     return "needs manual review"
 
 
-def _print_summary_table(results: list[dict[str, Any]]) -> None:
-    """Print per-answer_type accuracy, overall auto-scored accuracy, and manual review count."""
+def _print_summary_table(
+    results: list[dict[str, Any]],
+    *,
+    retrieval_hits: int | None = None,
+    retrieval_total: int | None = None,
+) -> None:
+    """Print per-answer_type accuracy, overall auto-scored accuracy, and optional hit rate."""
     by_type: dict[str, list[bool | str]] = defaultdict(list)
     for row in results:
         by_type[row["answer_type"]].append(row["correct"])
@@ -154,6 +161,9 @@ def _print_summary_table(results: list[dict[str, Any]]) -> None:
         f"{'OVERALL (auto)':<16} | {auto_total:>5} | {auto_correct:>7} | {overall_pct:6.1f}%"
     )
     print(f"Free-form rows needing manual review: {manual_review_count}")
+    if retrieval_hits is not None and retrieval_total:
+        hit_pct = retrieval_hits / retrieval_total * 100.0
+        print(f"Retrieval hit rate: {retrieval_hits}/{retrieval_total} ({hit_pct:.1f}%)")
     print("=" * 68)
 
 
@@ -165,6 +175,7 @@ def run_evaluation(
     top_k: int = DEFAULT_TOP_K,
     delay_seconds: float = 4.0,
     limit: int | None = None,
+    all_docs: bool = False,
 ) -> list[dict[str, Any]]:
     """Run evaluation on qasper_qa_dataset.csv, save results.csv, and print summary."""
     csv_file = Path(dataset_path)
@@ -188,58 +199,49 @@ def run_evaluation(
     if not rows:
         raise ValueError("No questions found to evaluate.")
 
-    # Group questions by document so each PDF is extracted and indexed only once
-    grouped: dict[str, list[tuple[int, dict[str, str]]]] = defaultdict(list)
-    for original_pos, row in enumerate(rows):
-        grouped[row["document"].strip()].append((original_pos, row))
-
     indexed_results: list[tuple[int, dict[str, Any]]] = []
     api_calls_made = 0
     processed_count = 0
     total_questions = len(rows)
+    retrieval_hits = 0
+    retrieval_total = 0
 
-    for doc_name, doc_items in grouped.items():
-        pdf_path = resolve_paper_path(papers_folder, doc_name)
-        print(f"\nIndexing document: {doc_name} -> {pdf_path.name} ({len(doc_items)} questions)")
-        try:
-            pages = extract_pages(pdf_path)
-            chunks = chunk_pages(
-                pages, size=DEFAULT_CHUNK_SIZE, overlap=DEFAULT_CHUNK_OVERLAP
-            )
-            index = build_index(chunks)
-            glossary = build_glossary(pages)
-        except PDFExtractionError as exc:
-            print(f"  [ERROR] Failed to process {pdf_path.name}: {exc}", file=sys.stderr)
-            for original_pos, row in doc_items:
-                indexed_results.append(
-                    (
-                        original_pos,
-                        {
-                            "id": row["id"],
-                            "question": row["question"],
-                            "expected_answer": row["expected_answer"],
-                            "model_answer": f"[Error] {exc}",
-                            "answer_type": row["answer_type"],
-                            "correct": (
-                                "needs manual review"
-                                if row["answer_type"].strip().lower() == "free_form"
-                                else False
-                            ),
-                        },
-                    )
+    if all_docs:
+        all_pdf_files = sorted(papers_folder.glob("*.pdf"))
+        if not all_pdf_files:
+            raise FileNotFoundError(f"No PDF files found inside '{papers_folder}'.")
+
+        combined_chunks = []
+        per_doc_glossaries = []
+        for pdf_file in all_pdf_files:
+            pages = extract_pages(pdf_file)
+            combined_chunks.extend(
+                chunk_pages(
+                    pages,
+                    size=DEFAULT_CHUNK_SIZE,
+                    overlap=DEFAULT_CHUNK_OVERLAP,
+                    doc_name=pdf_file.name,
                 )
-            continue
+            )
+            per_doc_glossaries.append((pdf_file.name, build_glossary(pages, doc_name=pdf_file.name)))
 
-        for original_pos, row in doc_items:
-            # Sleep between API calls to respect Gemini free-tier rate limits
+        combined_index = build_index(combined_chunks)
+        merged_glossary = merge_glossaries(per_doc_glossaries)
+        print(
+            f"\nIndexed ALL {len(all_pdf_files)} PDFs together "
+            f"({len(combined_chunks)} chunks) for multi-doc evaluation."
+        )
+
+        for original_pos, row in enumerate(rows):
             if api_calls_made > 0 and delay_seconds > 0:
                 time.sleep(delay_seconds)
 
+            target_pdf = resolve_paper_path(papers_folder, row["document"].strip())
             question = row["question"].strip()
             result = ask_document(
                 question,
-                index,
-                glossary=glossary,
+                combined_index,
+                glossary=merged_glossary,
                 k=top_k,
                 allow_general=False,
             )
@@ -247,6 +249,14 @@ def run_evaluation(
             processed_count += 1
             if result.retrieved_chunks:
                 api_calls_made += 1
+                retrieved_for_hit = result.retrieved_chunks
+            else:
+                retrieved_for_hit = retrieve(question, combined_index, k=top_k)
+
+            hit = any(c.doc_name == target_pdf.name for c in retrieved_for_hit)
+            retrieval_total += 1
+            if hit:
+                retrieval_hits += 1
 
             correct = score_answer(
                 model_answer=model_answer,
@@ -254,10 +264,9 @@ def run_evaluation(
                 expected_answer=row["expected_answer"],
                 expected_keywords=row["expected_keywords"],
             )
-
             print(
                 f"  [{processed_count}/{total_questions}] id={row['id']} "
-                f"({row['answer_type']}) -> correct={correct}"
+                f"({row['answer_type']}) -> correct={correct} | retrieval_hit={hit}"
             )
             print(f"    Q: {question}")
             print(f"    A: {model_answer}")
@@ -275,8 +284,94 @@ def run_evaluation(
                     },
                 )
             )
+    else:
+        # Group questions by document so each PDF is extracted and indexed only once
+        grouped: dict[str, list[tuple[int, dict[str, str]]]] = defaultdict(list)
+        for original_pos, row in enumerate(rows):
+            grouped[row["document"].strip()].append((original_pos, row))
 
-    # Restore original CSV ordering when writing results.csv
+        for doc_name, doc_items in grouped.items():
+            pdf_path = resolve_paper_path(papers_folder, doc_name)
+            print(
+                f"\nIndexing document: {doc_name} -> {pdf_path.name} ({len(doc_items)} questions)"
+            )
+            try:
+                pages = extract_pages(pdf_path)
+                chunks = chunk_pages(
+                    pages,
+                    size=DEFAULT_CHUNK_SIZE,
+                    overlap=DEFAULT_CHUNK_OVERLAP,
+                    doc_name=pdf_path.name,
+                )
+                index = build_index(chunks)
+                glossary = build_glossary(pages, doc_name=pdf_path.name)
+            except PDFExtractionError as exc:
+                print(f"  [ERROR] Failed to process {pdf_path.name}: {exc}", file=sys.stderr)
+                for original_pos, row in doc_items:
+                    indexed_results.append(
+                        (
+                            original_pos,
+                            {
+                                "id": row["id"],
+                                "question": row["question"],
+                                "expected_answer": row["expected_answer"],
+                                "model_answer": f"[Error] {exc}",
+                                "answer_type": row["answer_type"],
+                                "correct": (
+                                    "needs manual review"
+                                    if row["answer_type"].strip().lower() == "free_form"
+                                    else False
+                                ),
+                            },
+                        )
+                    )
+                continue
+
+            for original_pos, row in doc_items:
+                if api_calls_made > 0 and delay_seconds > 0:
+                    time.sleep(delay_seconds)
+
+                question = row["question"].strip()
+                result = ask_document(
+                    question,
+                    index,
+                    glossary=glossary,
+                    k=top_k,
+                    allow_general=False,
+                )
+                model_answer = result.answer
+                processed_count += 1
+                if result.retrieved_chunks:
+                    api_calls_made += 1
+
+                correct = score_answer(
+                    model_answer=model_answer,
+                    answer_type=row["answer_type"],
+                    expected_answer=row["expected_answer"],
+                    expected_keywords=row["expected_keywords"],
+                )
+
+                print(
+                    f"  [{processed_count}/{total_questions}] id={row['id']} "
+                    f"({row['answer_type']}) -> correct={correct}"
+                )
+                print(f"    Q: {question}")
+                print(f"    A: {model_answer}")
+
+                indexed_results.append(
+                    (
+                        original_pos,
+                        {
+                            "id": row["id"],
+                            "question": question,
+                            "expected_answer": row["expected_answer"],
+                            "model_answer": model_answer,
+                            "answer_type": row["answer_type"],
+                            "correct": correct,
+                        },
+                    )
+                )
+
     indexed_results.sort(key=lambda item: item[0])
     final_results = [item[1] for item in indexed_results]
 
@@ -286,7 +381,11 @@ def run_evaluation(
         writer.writerows(final_results)
 
     print(f"\nSaved {len(final_results)} rows to {out_file}")
-    _print_summary_table(final_results)
+    _print_summary_table(
+        final_results,
+        retrieval_hits=retrieval_hits if all_docs else None,
+        retrieval_total=retrieval_total if all_docs else None,
+    )
     return final_results
 
 
@@ -328,6 +427,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional limit on number of questions to evaluate (e.g. --limit 5).",
     )
+    parser.add_argument(
+        "--all-docs",
+        action="store_true",
+        help="Index all PDFs in papers/ together and report retrieval hit rate.",
+    )
     args = parser.parse_args(argv)
 
     if args.k < 1:
@@ -345,6 +449,7 @@ def main(argv: list[str] | None = None) -> int:
             top_k=args.k,
             delay_seconds=args.delay,
             limit=args.limit,
+            all_docs=args.all_docs,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
